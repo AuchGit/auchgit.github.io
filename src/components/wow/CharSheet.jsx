@@ -2,14 +2,15 @@
 // experience worked out until now, gear, bags, bank, auctions, professions, reputation,
 // quests. Yours in the launcher's "Charaktere", friends' on their profile, also in the app
 // (the website has a copy: scripts/sync-web-toolbox.py). Items with Wowhead's tooltips.
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronDown, ChevronLeft, ChevronsDownUp, ChevronsUpDown, Search, Shield, Sparkles, Wand2, X } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronsDownUp, ChevronsUpDown, ExternalLink, Minus, Plus, Search, Shield, Sparkles, Wand2, X } from 'lucide-react'
 import { AUCTION_LEFT, DIFFS, STANDINGS, coins, hoursText, itemList, nameOf, questColor, recipeList, restedNow, treePoints } from './wowChar'
 import { SLOTS, itemTip, tipNow } from './wowGear'
 import { CLASSES } from './toolbox'
 import { QUALITY } from './wowItems'
 import { decode, loadTalents, talentsNow } from './wowTalents'
+import { auctionOf, countsOf, craftable, loadMats, matsNow, matsOf, useMarket, vendorOf } from './wowMats'
 import { TipBox } from './Gear'
 import Talents from './Talents'
 
@@ -169,22 +170,124 @@ function passes(r, q, diffs, kind) {
   return true
 }
 
-function Recipe({ r, it, lang, setTip }) {
+/** A price in gold, silver, copper, small. */
+function Price({ c }) {
+  const m = coins(Math.ceil(c))
+  const part = (n, unit, color) => <><b className={`font-semibold ${color}`}>{n}</b><span className={`mr-0.5 text-[9.5px] ${color} opacity-70`}>{unit}</span></>
+  return (
+    <span className="tabular-nums text-[11px]">
+      {m.g > 0 && part(m.g, 'g', 'text-amber-300')}{(m.s > 0 || (m.g > 0 && m.c > 0)) && part(m.s, 's', 'text-slate-200')}{(m.c > 0 || (!m.g && !m.s)) && part(m.c, 'k', 'text-orange-300')}
+    </span>
+  )
+}
+const coinText = c => { const m = coins(c); return [m.g && `${m.g}g`, m.s && `${m.s}s`, (m.c || (!m.g && !m.s)) && `${m.c}k`].filter(Boolean).join(' ') }
+
+/**
+ * What a recipe needs: per material how many, who has them (this character; you or your other
+ * characters), what a vendor asks, or the last auction price. ctx from Professions.
+ */
+function Mats({ list, ctx, lang }) {
+  const [times, setTimes] = useState(1)
+  const [tip, setTip] = useState(null)
+  const items = useTips(list.map(m => m.id), lang)
+  const { here, mine, market, d, own, name } = ctx
+  // what you still have to get: this character's own (yours), or what you have (a friend's)
+  const have = id => (own ? here[id] || 0 : mine ? mine.counts[id] || 0 : here[id] || 0)
+  let cost = 0, unpriced = 0, short = 0
+  const rows = list.map((m, i) => {
+    const need = m.n * times
+    const v = vendorOf(d, market, m.id)
+    const a = v ? null : auctionOf(market, m.id)
+    const miss = Math.max(0, need - have(m.id))
+    if (miss) {
+      short += miss
+      if (v) cost += v.each * miss; else if (a) cost += a.each * miss; else unpriced += miss
+    }
+    return { m, i, need, v, a, miss }
+  })
+  const cnt = (n, need) => <span className={`tabular-nums text-[11.5px] ${n >= need ? 'text-emerald-300' : n > 0 ? 'text-amber-300' : 'text-ink-500'}`}>{n}</span>
+  const cols = mine ? 'grid-cols-[minmax(0,1fr)_3rem_3.5rem_3.5rem_6.5rem]' : 'grid-cols-[minmax(0,1fr)_3rem_3.5rem_6.5rem]'
+  const btn = 'grid h-5 w-5 place-items-center rounded text-ink-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30'
+  return (
+    <div className="mb-1 ml-5 mt-0.5 rounded-md bg-black/25 px-1.5 py-1">
+      <div className={`grid ${cols} items-center gap-x-2 text-[10px] uppercase tracking-wider text-ink-500`}>
+        <span className="flex items-center gap-1 normal-case tracking-normal">
+          <button type="button" className={btn} disabled={times <= 1} onClick={() => setTimes(t => Math.max(1, t - 1))} title="Weniger"><Minus size={11} /></button>
+          <span className="min-w-[2.2rem] text-center text-[11px] text-ink-200">{times}×</span>
+          <button type="button" className={btn} onClick={() => setTimes(t => Math.min(200, t + 1))} title="Mehr"><Plus size={11} /></button>
+        </span>
+        <span className="text-right">Braucht</span>
+        <span className="truncate text-right normal-case tracking-normal" title={name}>{own ? 'Hier' : name}</span>
+        {mine && <span className="truncate text-right normal-case tracking-normal" title={mine.who.map(w => `${w.name}: Taschen und Bank`).join('\n')}>{mine.label}</span>}
+        <span className="text-right">Preis</span>
+      </div>
+      {rows.map(({ m, i, need, v, a, miss }) => {
+        const it = items[i]
+        const per = mine ? mine.who.filter(w => w.counts[m.id]).map(w => `${w.name}: ${w.counts[m.id]}`).join('\n') : ''
+        return (
+          <div key={m.id} className={`grid ${cols} h-6 items-center gap-x-2`}>
+            <a href={`${WH(lang)}/item=${m.id}`} target="_blank" rel="noreferrer" {...hoverTip(setTip, m.id)} className="flex min-w-0 items-center gap-1.5 hover:underline">
+              <img src={ICON(it?.icon)} alt="" className="h-4 w-4 shrink-0 rounded-sm border" style={{ borderColor: it ? qColor(it) : 'rgba(255,255,255,.12)' }} loading="lazy" />
+              <span className="truncate text-[11.5px]" style={it ? { color: qColor(it) } : undefined}>{it?.name || `Item ${m.id}`}</span>
+            </a>
+            <span className="text-right tabular-nums text-[11.5px] text-ink-200">{need}</span>
+            <span className="text-right">{cnt(here[m.id] || 0, need)}</span>
+            {mine && <span className="text-right" title={per || undefined}>{cnt(mine.counts[m.id] || 0, need)}</span>}
+            <span className="flex items-baseline justify-end gap-1 whitespace-nowrap">
+              {v ? (
+                <span title={`${v.q > 1 ? `${v.q} Stück für ${coinText(v.p)}, ` : ''}${v.seen ? `bei ${v.n || 'einem Händler'}${v.z ? `, ${v.z}` : ''}${v.l ? ' (begrenzter Vorrat)' : ''}` : 'Preis des Spiels bei Händlern für Handwerkswaren. Genau, sobald du im Spiel einen Händler öffnest, der es verkauft.'}`}>
+                  <Price c={v.each} /> <span className="text-[10px] text-sky-300">Händler</span>
+                </span>
+              ) : a ? (
+                <span className={miss ? '' : 'opacity-50'} title={`Zuletzt im Auktionshaus ${ago(a.at)}, pro Stück`}>
+                  <Price c={a.each} /> <span className="text-[10px] text-amber-300/80">AH</span>
+                </span>
+              ) : <span className="text-[11px] text-ink-600" title="Kein Händler bekannt, kein Auktionspreis (im Spiel das Auktionshaus scannen)">–</span>}
+            </span>
+          </div>
+        )
+      })}
+      <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 border-t border-white/[0.06] pt-0.5 text-[11px] text-ink-400">
+        {short === 0 ? <span className="text-emerald-300">{own ? 'Alles da.' : mine ? 'Du hast alles.' : 'Alles da.'}</span> : (
+          <>
+            <span>{own || !mine ? 'Fehlt' : 'Dir fehlen'} {short} Teile{cost > 0 ? ', kaufen ca.' : ''}</span>
+            {cost > 0 && <Price c={cost} />}
+            {unpriced > 0 && <span className="text-ink-500">({unpriced} ohne Preis)</span>}
+          </>
+        )}
+      </div>
+      <Tip tip={tip} lang={lang} />
+    </div>
+  )
+}
+
+function Recipe({ r, it, lang, setTip, ctx }) {
+  const [open, setOpen] = useState(false)
   const url = r.id > 0 ? `${WH(lang)}/item=${r.id}` : r.id < 0 ? `${WH(lang)}/spell=${-r.id}` : null
   const diff = DIFFS[r.d]
+  const mats = ctx?.d ? matsOf(ctx.d, r.id) : []
+  const can = mats.length ? craftable(mats, ctx.here) : 0
   return (
-    <a href={url || undefined} target="_blank" rel="noreferrer" {...(r.id > 0 ? hoverTip(setTip, r.id, r.n) : {})}
-      className="flex h-7 items-center gap-1.5 rounded-md px-1 hover:bg-white/[0.05]">
-      <span className="h-4 w-[3px] shrink-0 rounded-full" style={{ background: diff ? diff[1] : 'transparent' }} title={diff ? `${diff[0]}: ${diff[2]}` : undefined} />
-      {r.id > 0 ? <img src={ICON(it?.icon)} alt="" className="h-5 w-5 shrink-0 rounded border" style={{ borderColor: it ? qColor(it) : 'rgba(255,255,255,.12)' }} loading="lazy" />
-        : <span className="grid h-5 w-5 shrink-0 place-items-center rounded border border-white/10 text-brand-300"><Wand2 size={11} /></span>}
-      <span className="min-w-0 flex-1 truncate text-[12px]" style={it ? { color: qColor(it) } : undefined}>{r.n}</span>
-    </a>
+    <div className={open ? 'sm:col-span-2' : ''}>
+      <div className="group flex h-7 items-center gap-1.5 rounded-md px-1 hover:bg-white/[0.05]">
+        <button type="button" onClick={() => mats.length && setOpen(v => !v)} {...(r.id > 0 ? hoverTip(setTip, r.id, r.n) : {})}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${mats.length ? '' : 'cursor-default'}`}>
+          <span className="h-4 w-[3px] shrink-0 rounded-full" style={{ background: diff ? diff[1] : 'transparent' }} title={diff ? `${diff[0]}: ${diff[2]}` : undefined} />
+          {r.id > 0 ? <img src={ICON(it?.icon)} alt="" className="h-5 w-5 shrink-0 rounded border" style={{ borderColor: it ? qColor(it) : 'rgba(255,255,255,.12)' }} loading="lazy" />
+            : <span className="grid h-5 w-5 shrink-0 place-items-center rounded border border-white/10 text-brand-300"><Wand2 size={11} /></span>}
+          <span className="min-w-0 flex-1 truncate text-[12px]" style={it ? { color: qColor(it) } : undefined}>{r.n}</span>
+          {can > 0 && <span className="shrink-0 rounded bg-emerald-400/10 px-1 text-[10.5px] tabular-nums text-emerald-300" title={`${ctx.own ? 'Mit dem, was hier in Taschen und Bank liegt' : `Mit dem, was ${ctx.name} hat`}: ${can}× herstellbar`}>{can}×</span>}
+          {mats.length > 0 && <ChevronDown size={12} className={`shrink-0 text-ink-500 transition-transform ${open ? '' : '-rotate-90'}`} />}
+        </button>
+        {url && <a href={url} target="_blank" rel="noreferrer" title="Auf Wowhead" className="shrink-0 text-ink-600 opacity-0 hover:text-white group-hover:opacity-100"><ExternalLink size={11} /></a>}
+      </div>
+      {open && mats.length > 0 && <Mats list={mats} ctx={ctx} lang={lang} />}
+    </div>
   )
 }
 
 /** A profession: its bar, and everything it can make by category (from the game's profession window). */
-function Profession({ prof, recipes, lang, filter, fold }) {
+function Profession({ prof, recipes, lang, filter, fold, ctx }) {
   const [open, setOpen] = useState(false)
   const [shut, setShut] = useState(() => new Set())
   const [tip, setTip] = useState(null)
@@ -238,7 +341,7 @@ function Profession({ prof, recipes, lang, filter, fold }) {
                       )}
                       {!closed && (
                         <div className={`grid grid-cols-1 gap-x-3 sm:grid-cols-2 ${flat ? '' : 'pl-3'}`}>
-                          {c.list.map((r, k) => <Recipe key={k} r={r} it={r.id > 0 ? byId[r.id] : null} lang={lang} setTip={setTip} />)}
+                          {c.list.map((r, k) => <Recipe key={k} r={r} it={r.id > 0 ? byId[r.id] : null} lang={lang} setTip={setTip} ctx={ctx} />)}
                         </div>
                       )}
                     </div>
@@ -259,6 +362,24 @@ function Professions({ p, lang }) {
   const [diffs, setDiffs] = useState([])
   const [kind, setKind] = useState('all')
   const [fold, setFold] = useState(null)
+  const [d, setD] = useState(matsNow)
+  useEffect(() => { if (!d) loadMats().then(setD, () => {}) }, [d])
+  const market = useMarket()
+  const ctx = useMemo(() => {
+    const here = countsOf(p)
+    // the launcher: your characters (on your own: the others; on a friend's: all of yours)
+    const chars = market?.own || []
+    const own = chars.some(x => x.key === p.key && (x.account || '') === (p.account || ''))
+    const others = chars.filter(x => !(x.key === p.key && (x.account || '') === (p.account || '')))
+    let mine = null
+    if (market && others.length) {
+      const counts = {}
+      const who = others.map(x => ({ name: nameOf(x), counts: countsOf(x) }))
+      for (const w of who) for (const [id, n] of Object.entries(w.counts)) counts[id] = (counts[id] || 0) + n
+      mine = { label: own ? 'Twinks' : 'Du', counts, who }
+    }
+    return { d, here, mine, market, own, name: nameOf(p) }
+  }, [p, market, d])
   if (!p.profs?.length) return <p className="px-1 text-[12px] text-ink-500">Keine Berufe.</p>
   const lists = p.profs.map(x => recipeList(p.recipes?.[x.n]))
   const any = lists.some(l => l.length)
@@ -287,7 +408,7 @@ function Professions({ p, lang }) {
           <button type="button" title="Alle Kategorien zu" className={chip(false)} onClick={() => setFold({ shut: true })}><ChevronsDownUp size={12} /></button>
         </div>
       )}
-      {p.profs.map((x, k) => <Profession key={x.n} prof={x} recipes={lists[k]} lang={lang} filter={filter} fold={fold} />)}
+      {p.profs.map((x, k) => <Profession key={x.n} prof={x} recipes={lists[k]} lang={lang} filter={filter} fold={fold} ctx={ctx} />)}
     </div>
   )
 }
